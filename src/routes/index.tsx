@@ -6,6 +6,8 @@ import {
   generateQuestions,
   evaluateAnswer,
   generateFinalReport,
+  getHint,
+  explainSkipped,
 } from "@/lib/interview.functions";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -20,6 +22,7 @@ import {
 import {
   Sparkles, ArrowRight, Brain, MessageSquareText, Target, Loader2,
   RotateCcw, TrendingUp, CheckCircle2, AlertCircle, Trophy,
+  Lightbulb, HelpCircle, BookOpen, SkipForward,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -36,12 +39,21 @@ type Evaluation = {
   modelAnswer: string;
   feedback: string;
 };
+type SkipInfo = {
+  idealAnswer: string;
+  explanation: string;
+  learningTips: string[];
+  feedback: string;
+};
+type QuestionStatus = "pending" | "answered" | "skipped" | "hint-used-answered";
 type Report = {
   overallScore: number;
   readiness: "needs-work" | "developing" | "solid" | "interview-ready";
   summary: string;
   topStrengths: string[];
   focusAreas: string[];
+  topicsToImprove: string[];
+  recommendations: string[];
   studyPlan: string[];
 };
 
@@ -64,6 +76,8 @@ function InterviewApp() {
   const genQuestions = useServerFn(generateQuestions);
   const evalAnswer = useServerFn(evaluateAnswer);
   const genReport = useServerFn(generateFinalReport);
+  const fetchHint = useServerFn(getHint);
+  const fetchSkip = useServerFn(explainSkipped);
 
   const [stage, setStage] = useState<Stage>("setup");
   const [domain, setDomain] = useState("Machine Learning");
@@ -75,22 +89,33 @@ function InterviewApp() {
   const [idx, setIdx] = useState(0);
   const [answer, setAnswer] = useState("");
   const [evaluations, setEvaluations] = useState<(Evaluation | null)[]>([]);
+  const [skips, setSkips] = useState<(SkipInfo | null)[]>([]);
   const [answers, setAnswers] = useState<string[]>([]);
+  const [statuses, setStatuses] = useState<QuestionStatus[]>([]);
+  const [hintsUsed, setHintsUsed] = useState<boolean[]>([]);
+  const [hint, setHint] = useState<string | null>(null);
   const [report, setReport] = useState<Report | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [evaluating, setEvaluating] = useState(false);
+  const [hintLoading, setHintLoading] = useState(false);
+  const [skipLoading, setSkipLoading] = useState(false);
 
   async function start() {
     if (!role.trim()) { toast.error("Enter a role"); return; }
     setLoading(true);
     try {
       const res = await genQuestions({ data: { domain, role, level, count } });
+      const n = res.questions.length;
       setQuestions(res.questions);
-      setEvaluations(new Array(res.questions.length).fill(null));
-      setAnswers(new Array(res.questions.length).fill(""));
+      setEvaluations(new Array(n).fill(null));
+      setSkips(new Array(n).fill(null));
+      setAnswers(new Array(n).fill(""));
+      setStatuses(new Array(n).fill("pending"));
+      setHintsUsed(new Array(n).fill(false));
       setIdx(0);
       setAnswer("");
+      setHint(null);
       setStage("session");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Failed to generate");
@@ -102,19 +127,49 @@ function InterviewApp() {
     setEvaluating(true);
     try {
       const q = questions[idx];
-      const res = await evalAnswer({ data: { domain, role, question: q.question, answer } });
+      const res = await evalAnswer({ data: { domain, role, question: q.question, answer, hintUsed: hintsUsed[idx] } });
       const nextEvals = [...evaluations]; nextEvals[idx] = res;
       const nextAns = [...answers]; nextAns[idx] = answer;
-      setEvaluations(nextEvals); setAnswers(nextAns);
+      const nextStatuses = [...statuses];
+      nextStatuses[idx] = hintsUsed[idx] ? "hint-used-answered" : "answered";
+      setEvaluations(nextEvals); setAnswers(nextAns); setStatuses(nextStatuses);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Evaluation failed");
     } finally { setEvaluating(false); }
+  }
+
+  async function requestHint() {
+    setHintLoading(true);
+    try {
+      const q = questions[idx];
+      const res = await fetchHint({ data: { domain, role, question: q.question } });
+      setHint(res.hint);
+      const next = [...hintsUsed]; next[idx] = true;
+      setHintsUsed(next);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Hint failed");
+    } finally { setHintLoading(false); }
+  }
+
+  async function skipQuestion() {
+    setSkipLoading(true);
+    try {
+      const q = questions[idx];
+      const res = await fetchSkip({ data: { domain, role, question: q.question } });
+      const nextSkips = [...skips]; nextSkips[idx] = res;
+      const nextStatuses = [...statuses]; nextStatuses[idx] = "skipped";
+      const nextAns = [...answers]; nextAns[idx] = "";
+      setSkips(nextSkips); setStatuses(nextStatuses); setAnswers(nextAns);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not fetch explanation");
+    } finally { setSkipLoading(false); }
   }
 
   async function nextQuestion() {
     if (idx < questions.length - 1) {
       setIdx(idx + 1);
       setAnswer("");
+      setHint(null);
     } else {
       setLoading(true);
       try {
@@ -122,6 +177,11 @@ function InterviewApp() {
           question: q.question,
           answer: answers[i] || "",
           score: evaluations[i]?.score ?? 0,
+          status: statuses[i] === "skipped"
+            ? ("skipped" as const)
+            : statuses[i] === "hint-used-answered"
+              ? ("hint-used" as const)
+              : ("answered" as const),
         }));
         const r = await genReport({ data: { domain, role, results } });
         setReport(r);
@@ -133,9 +193,16 @@ function InterviewApp() {
   }
 
   function reset() {
-    setStage("setup"); setQuestions([]); setEvaluations([]); setAnswers([]);
-    setReport(null); setIdx(0); setAnswer("");
+    setStage("setup"); setQuestions([]); setEvaluations([]); setSkips([]);
+    setAnswers([]); setStatuses([]); setHintsUsed([]);
+    setReport(null); setIdx(0); setAnswer(""); setHint(null);
   }
+
+  const counts = {
+    answered: statuses.filter((s) => s === "answered").length,
+    hint: statuses.filter((s) => s === "hint-used-answered").length,
+    skipped: statuses.filter((s) => s === "skipped").length,
+  };
 
   return (
     <div className="min-h-screen">
@@ -155,12 +222,18 @@ function InterviewApp() {
             questions={questions} idx={idx}
             answer={answer} setAnswer={setAnswer}
             evaluation={evaluations[idx]}
+            skip={skips[idx]}
+            status={statuses[idx]}
+            hint={hint} hintUsed={hintsUsed[idx]}
+            counts={counts}
             onSubmit={submitAnswer} onNext={nextQuestion}
+            onHint={requestHint} onSkip={skipQuestion}
             evaluating={evaluating} finishing={loading}
+            hintLoading={hintLoading} skipLoading={skipLoading}
           />
         )}
         {stage === "report" && report && (
-          <ReportView report={report} onReset={reset} />
+          <ReportView report={report} counts={counts} total={questions.length} onReset={reset} />
         )}
       </main>
     </div>
@@ -294,13 +367,21 @@ function SessionView(props: {
   questions: Question[]; idx: number;
   answer: string; setAnswer: (v: string) => void;
   evaluation: Evaluation | null;
+  skip: SkipInfo | null;
+  status: QuestionStatus;
+  hint: string | null; hintUsed: boolean;
+  counts: { answered: number; hint: number; skipped: number };
   onSubmit: () => void; onNext: () => void;
+  onHint: () => void; onSkip: () => void;
   evaluating: boolean; finishing: boolean;
+  hintLoading: boolean; skipLoading: boolean;
 }) {
-  const { questions, idx, evaluation } = props;
+  const { questions, idx, evaluation, skip, status, hint, hintUsed } = props;
   const q = questions[idx];
-  const progress = ((idx + (evaluation ? 1 : 0)) / questions.length) * 100;
+  const done = status !== "pending";
+  const progress = ((idx + (done ? 1 : 0)) / questions.length) * 100;
   const isLast = idx === questions.length - 1;
+  const locked = done || props.evaluating || props.skipLoading;
 
   return (
     <div className="space-y-6">
@@ -309,46 +390,105 @@ function SessionView(props: {
           <span className="text-muted-foreground">
             Question <span className="font-medium text-foreground">{idx + 1}</span> of {questions.length}
           </span>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Badge variant="secondary" className="capitalize">{q.type.replace("-", " ")}</Badge>
             <Badge variant="outline" className="capitalize border-gold/50">{q.difficulty}</Badge>
           </div>
         </div>
         <Progress value={progress} className="h-1.5" />
+        <div className="flex flex-wrap gap-2 pt-1 text-xs">
+          <StatusPill icon={<CheckCircle2 className="h-3 w-3" />} label={`Answered ${props.counts.answered}`} tone="success" />
+          <StatusPill icon={<Lightbulb className="h-3 w-3" />} label={`Hint used ${props.counts.hint}`} tone="gold" />
+          <StatusPill icon={<SkipForward className="h-3 w-3" />} label={`Skipped ${props.counts.skipped}`} tone="muted" />
+        </div>
       </div>
 
       <Card className="border-border/70 shadow-[var(--shadow-elev)]">
         <CardHeader>
-          <div className="text-xs uppercase tracking-widest text-muted-foreground">The question</div>
+          <div className="flex items-center justify-between">
+            <div className="text-xs uppercase tracking-widest text-muted-foreground">The question</div>
+            {status === "skipped" && <Badge variant="outline" className="border-muted-foreground/40">Skipped</Badge>}
+            {status === "hint-used-answered" && <Badge variant="outline" className="border-gold/50 text-gold-foreground">Hint used</Badge>}
+            {status === "answered" && <Badge variant="outline" className="border-success/40 text-success">Answered</Badge>}
+          </div>
           <CardTitle className="font-display text-2xl font-normal leading-snug md:text-3xl">
             {q.question}
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
-          <Textarea
-            placeholder="Type your answer here. Think out loud — structure, examples, trade-offs."
-            value={props.answer}
-            onChange={(e) => props.setAnswer(e.target.value)}
-            className="min-h-[180px] resize-y text-base"
-            disabled={!!evaluation || props.evaluating}
-          />
-          {!evaluation && (
-            <Button
-              onClick={props.onSubmit} disabled={props.evaluating}
-              className="bg-primary text-primary-foreground hover:bg-primary/90"
-            >
-              {props.evaluating ? (
-                <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Evaluating…</>
-              ) : ("Submit answer")}
-            </Button>
+          {hint && (
+            <div className="rounded-lg border border-gold/40 bg-gold/10 p-4">
+              <div className="mb-1 flex items-center gap-2 text-sm font-medium">
+                <Lightbulb className="h-4 w-4 text-gold" /> Hint
+              </div>
+              <p className="text-sm leading-relaxed">{hint}</p>
+            </div>
+          )}
+          {status !== "skipped" && (
+            <Textarea
+              placeholder="Type your answer here. Think out loud — structure, examples, trade-offs."
+              value={props.answer}
+              onChange={(e) => props.setAnswer(e.target.value)}
+              className="min-h-[180px] resize-y text-base"
+              disabled={locked}
+            />
+          )}
+          {!done && (
+            <div className="flex flex-wrap gap-2">
+              <Button
+                onClick={props.onSubmit} disabled={props.evaluating || props.skipLoading}
+                className="bg-primary text-primary-foreground hover:bg-primary/90"
+              >
+                {props.evaluating ? (
+                  <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Evaluating…</>
+                ) : ("Submit answer")}
+              </Button>
+              <Button
+                variant="outline" onClick={props.onHint}
+                disabled={props.hintLoading || hintUsed || props.evaluating}
+                className="border-gold/50"
+              >
+                {props.hintLoading ? (
+                  <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Fetching hint…</>
+                ) : (
+                  <><Lightbulb className="mr-2 h-4 w-4" /> {hintUsed ? "Hint shown" : "Need a hint"}</>
+                )}
+              </Button>
+              <Button
+                variant="ghost" onClick={props.onSkip}
+                disabled={props.skipLoading || props.evaluating}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                {props.skipLoading ? (
+                  <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Loading…</>
+                ) : (
+                  <><HelpCircle className="mr-2 h-4 w-4" /> I don't know</>
+                )}
+              </Button>
+            </div>
           )}
         </CardContent>
       </Card>
 
-      {evaluation && (
+      {evaluation && status !== "skipped" && (
         <EvalCard evaluation={evaluation} onNext={props.onNext} isLast={isLast} finishing={props.finishing} />
       )}
+      {skip && status === "skipped" && (
+        <SkipCard skip={skip} onNext={props.onNext} isLast={isLast} finishing={props.finishing} />
+      )}
     </div>
+  );
+}
+
+function StatusPill({ icon, label, tone }: { icon: React.ReactNode; label: string; tone: "success" | "gold" | "muted" }) {
+  const cls =
+    tone === "success" ? "border-success/40 bg-success/10 text-success" :
+    tone === "gold" ? "border-gold/40 bg-gold/10" :
+    "border-border bg-muted text-muted-foreground";
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${cls}`}>
+      {icon} {label}
+    </span>
   );
 }
 
@@ -392,20 +532,64 @@ function EvalCard({ evaluation, onNext, isLast, finishing }: {
           </div>
         </details>
 
-        <Button
-          onClick={onNext} disabled={finishing}
-          className="w-full bg-primary text-primary-foreground hover:bg-primary/90"
-        >
-          {finishing ? (
-            <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Preparing report…</>
-          ) : isLast ? (
-            <>Finish & see report <Trophy className="ml-2 h-4 w-4" /></>
-          ) : (
-            <>Next question <ArrowRight className="ml-2 h-4 w-4" /></>
-          )}
-        </Button>
+        <NextButton onNext={onNext} isLast={isLast} finishing={finishing} />
       </CardContent>
     </Card>
+  );
+}
+
+function SkipCard({ skip, onNext, isLast, finishing }: {
+  skip: SkipInfo; onNext: () => void; isLast: boolean; finishing: boolean;
+}) {
+  return (
+    <Card className="border-border/70">
+      <CardHeader>
+        <div className="text-xs uppercase tracking-widest text-muted-foreground">Learning moment</div>
+        <CardTitle className="font-display text-2xl font-normal">No worries — let's learn it</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-5">
+        <p className="text-sm leading-relaxed text-muted-foreground">{skip.feedback}</p>
+
+        <div className="rounded-lg border border-border bg-card p-4">
+          <div className="mb-2 flex items-center gap-2 text-sm font-medium">
+            <BookOpen className="h-4 w-4 text-primary" /> Ideal answer
+          </div>
+          <div className="prose prose-sm max-w-none text-foreground">
+            <ReactMarkdown>{skip.idealAnswer}</ReactMarkdown>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-border bg-muted/40 p-4">
+          <div className="mb-2 flex items-center gap-2 text-sm font-medium">
+            <Brain className="h-4 w-4" /> Concept explained
+          </div>
+          <div className="prose prose-sm max-w-none text-foreground">
+            <ReactMarkdown>{skip.explanation}</ReactMarkdown>
+          </div>
+        </div>
+
+        <FbList icon={<Lightbulb className="h-4 w-4 text-gold" />} title="Tips for next time" items={skip.learningTips} />
+
+        <NextButton onNext={onNext} isLast={isLast} finishing={finishing} />
+      </CardContent>
+    </Card>
+  );
+}
+
+function NextButton({ onNext, isLast, finishing }: { onNext: () => void; isLast: boolean; finishing: boolean }) {
+  return (
+    <Button
+      onClick={onNext} disabled={finishing}
+      className="w-full bg-primary text-primary-foreground hover:bg-primary/90"
+    >
+      {finishing ? (
+        <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Preparing report…</>
+      ) : isLast ? (
+        <>Finish & see report <Trophy className="ml-2 h-4 w-4" /></>
+      ) : (
+        <>Next question <ArrowRight className="ml-2 h-4 w-4" /></>
+      )}
+    </Button>
   );
 }
 
@@ -420,7 +604,12 @@ function FbList({ icon, title, items }: { icon: React.ReactNode; title: string; 
   );
 }
 
-function ReportView({ report, onReset }: { report: Report; onReset: () => void }) {
+function ReportView({ report, counts, total, onReset }: {
+  report: Report;
+  counts: { answered: number; hint: number; skipped: number };
+  total: number;
+  onReset: () => void;
+}) {
   const readinessLabel = {
     "needs-work": "Needs work",
     "developing": "Developing",
@@ -455,11 +644,23 @@ function ReportView({ report, onReset }: { report: Report; onReset: () => void }
           </div>
         </div>
         <CardContent className="space-y-6 pt-6">
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+            <Stat label="Total" value={total} />
+            <Stat label="Answered" value={counts.answered} tone="success" />
+            <Stat label="Hint used" value={counts.hint} tone="gold" />
+            <Stat label="Skipped" value={counts.skipped} tone="muted" />
+          </div>
+
           <p className="text-base leading-relaxed">{report.summary}</p>
+
           <div className="grid gap-4 md:grid-cols-2">
             <FbList icon={<CheckCircle2 className="h-4 w-4 text-success" />} title="Top strengths" items={report.topStrengths} />
             <FbList icon={<Target className="h-4 w-4 text-gold" />} title="Focus areas" items={report.focusAreas} />
           </div>
+
+          <FbList icon={<BookOpen className="h-4 w-4 text-primary" />} title="Topics to improve" items={report.topicsToImprove} />
+          <FbList icon={<Sparkles className="h-4 w-4 text-gold" />} title="Personalized recommendations" items={report.recommendations} />
+
           <div className="rounded-lg border border-border bg-accent/40 p-5">
             <div className="mb-3 flex items-center gap-2 text-sm font-medium">
               <TrendingUp className="h-4 w-4" /> Your study plan
@@ -478,6 +679,20 @@ function ReportView({ report, onReset }: { report: Report; onReset: () => void }
           </Button>
         </CardContent>
       </Card>
+    </div>
+  );
+}
+
+function Stat({ label, value, tone }: { label: string; value: number; tone?: "success" | "gold" | "muted" }) {
+  const cls =
+    tone === "success" ? "text-success" :
+    tone === "gold" ? "text-gold" :
+    tone === "muted" ? "text-muted-foreground" :
+    "text-foreground";
+  return (
+    <div className="rounded-lg border border-border bg-card p-4">
+      <div className="text-xs uppercase tracking-widest text-muted-foreground">{label}</div>
+      <div className={`font-display text-3xl ${cls}`}>{value}</div>
     </div>
   );
 }
