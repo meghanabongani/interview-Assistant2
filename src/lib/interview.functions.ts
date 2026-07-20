@@ -56,6 +56,7 @@ const EvaluateInput = z.object({
   role: z.string(),
   question: z.string(),
   answer: z.string().min(1),
+  hintUsed: z.boolean().optional(),
 });
 
 const EvaluationSchema = z.object({
@@ -79,6 +80,7 @@ export const evaluateAnswer = createServerFn({ method: "POST" })
 Domain: ${data.domain}
 Role: ${data.role}
 Question: ${data.question}
+${data.hintUsed ? "Note: The candidate used a hint before answering. Consider this in your feedback but do not penalize heavily." : ""}
 
 Candidate's answer:
 """
@@ -98,6 +100,85 @@ Score from 0-10. Give 2-4 specific strengths, 2-4 specific improvements, a conci
     }
   });
 
+const HintInput = z.object({
+  domain: z.string(),
+  role: z.string(),
+  question: z.string(),
+});
+
+const HintSchema = z.object({
+  hint: z.string(),
+});
+
+export const getHint = createServerFn({ method: "POST" })
+  .inputValidator((d: unknown) => HintInput.parse(d))
+  .handler(async ({ data }) => {
+    const provider = getProvider();
+    try {
+      const { output } = await generateText({
+        model: provider(MODEL),
+        system: SYSTEM_PROMPT,
+        prompt: `Provide a short hint (1-2 sentences) that nudges the candidate toward answering the question without revealing the full answer. Return valid JSON only.
+
+Domain: ${data.domain}
+Role: ${data.role}
+Question: ${data.question}`,
+        output: Output.object({ schema: HintSchema }),
+      });
+      return output;
+    } catch (error) {
+      if (NoObjectGeneratedError.isInstance(error)) {
+        const parsed = HintSchema.safeParse(JSON.parse(error.text || "{}"));
+        if (parsed.success) return parsed.data;
+      }
+      throw error;
+    }
+  });
+
+const SkipInput = z.object({
+  domain: z.string(),
+  role: z.string(),
+  question: z.string(),
+});
+
+const SkipSchema = z.object({
+  idealAnswer: z.string(),
+  explanation: z.string(),
+  learningTips: z.array(z.string()),
+  feedback: z.string(),
+});
+
+export const explainSkipped = createServerFn({ method: "POST" })
+  .inputValidator((d: unknown) => SkipInput.parse(d))
+  .handler(async ({ data }) => {
+    const provider = getProvider();
+    try {
+      const { output } = await generateText({
+        model: provider(MODEL),
+        system: SYSTEM_PROMPT,
+        prompt: `The candidate chose "I Don't Know" for this question. Do NOT penalize them — this is a learning moment. Return valid JSON only.
+
+Domain: ${data.domain}
+Role: ${data.role}
+Question: ${data.question}
+
+Provide:
+- idealAnswer: a clear, well-structured ideal answer
+- explanation: a friendly, plain-language explanation of the underlying concept
+- learningTips: 2-3 concrete, encouraging tips to help them answer similar questions next time
+- feedback: a warm, encouraging 1-2 sentence note that reframes not-knowing as an opportunity to learn`,
+        output: Output.object({ schema: SkipSchema }),
+      });
+      return output;
+    } catch (error) {
+      if (NoObjectGeneratedError.isInstance(error)) {
+        const parsed = SkipSchema.safeParse(JSON.parse(error.text || "{}"));
+        if (parsed.success) return parsed.data;
+      }
+      throw error;
+    }
+  });
+
 const ReportInput = z.object({
   domain: z.string(),
   role: z.string(),
@@ -106,6 +187,7 @@ const ReportInput = z.object({
       question: z.string(),
       answer: z.string(),
       score: z.number(),
+      status: z.enum(["answered", "skipped", "hint-used"]),
     }),
   ),
 });
@@ -116,6 +198,8 @@ const ReportSchema = z.object({
   summary: z.string(),
   topStrengths: z.array(z.string()),
   focusAreas: z.array(z.string()),
+  topicsToImprove: z.array(z.string()),
+  recommendations: z.array(z.string()),
   studyPlan: z.array(z.string()),
 });
 
@@ -133,9 +217,17 @@ Domain: ${data.domain}
 Role: ${data.role}
 
 Results:
-${data.results.map((r, i) => `Q${i + 1} (score ${r.score}/10): ${r.question}\nAnswer: ${r.answer}`).join("\n\n")}
+${data.results.map((r, i) => `Q${i + 1} [${r.status}] (score ${r.score}/10): ${r.question}\nAnswer: ${r.answer || "(no answer — skipped)"}`).join("\n\n")}
 
-Give overall score (average, one decimal), readiness tier, 2-3 sentence summary, top strengths, focus areas, and a concrete 5-step study plan.`,
+Give:
+- overallScore: average of answered/hint-used scores only, one decimal. Skipped questions do NOT count as zero.
+- readiness tier
+- 2-3 sentence summary
+- topStrengths
+- focusAreas
+- topicsToImprove: derived from skipped questions and weakly answered ones
+- recommendations: personalized, actionable recommendations
+- studyPlan: concrete 5-step study plan`,
         output: Output.object({ schema: ReportSchema }),
       });
       return output;
