@@ -118,6 +118,9 @@ function RootComponent() {
   return (
     <QueryClientProvider client={queryClient}>
       <Outlet />
+      <SonnerToaster />
     </QueryClientProvider>
   );
 }
+
+import { Toaster as SonnerToaster } from "@/components/ui/sonner";
